@@ -57,6 +57,12 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
 
   private val knownGatts = mutableListOf<BluetoothGatt>()
 
+  // Android runs one GATT operation at a time per connection; a second
+  // writeDescriptor issued before the first one completes returns false and is
+  // lost. Descriptor writes are queued and sent one by one.
+  private val pendingDescriptorWrites = mutableMapOf<String, java.util.ArrayDeque<BluetoothGattDescriptor>>()
+  private val descriptorWriteInFlight = mutableSetOf<String>()
+
   private fun sendMessage(messageChannel: BasicMessageChannel<Any>, message: Map<String, Any>) {
     mainThreadHandler.post { messageChannel.send(message) }
   }
@@ -93,10 +99,14 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
         val deviceId = call.argument<String>("deviceId")!!
         val gatt = knownGatts.find { it.device.address == deviceId }
                 ?: return result.error("IllegalArgument", "Unknown deviceId: $deviceId", null)
+        // close() unregisters the callback, so no STATE_DISCONNECTED arrives
+        // afterwards; the disconnected message is sent here instead.
         cleanConnection(gatt)
+        sendMessage(messageConnector, mapOf(
+          "deviceId" to deviceId,
+          "ConnectionState" to "disconnected"
+        ))
         result.success(null)
-        //FIXME If `disconnect` is called before BluetoothGatt.STATE_CONNECTED
-        // there will be no `disconnected` message any more
       }
       "discoverServices" -> {
         val deviceId = call.argument<String>("deviceId")!!
@@ -112,7 +122,9 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
         val bleInputProperty = call.argument<String>("bleInputProperty")!!
         val gatt = knownGatts.find { it.device.address == deviceId }
                 ?: return result.error("IllegalArgument", "Unknown deviceId: $deviceId", null)
-        gatt.setNotifiable(service to characteristic, bleInputProperty)
+        val descriptor = gatt.prepareNotifiable(service to characteristic, bleInputProperty)
+                ?: return result.error("Characteristic unavailable", "$service/$characteristic", null)
+        enqueueDescriptorWrite(gatt, descriptor)
         result.success(null)
       }
       "requestMtu" -> {
@@ -159,9 +171,38 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
     }
   }
 
+  // Every BluetoothGatt has to be closed, or its client stays registered with
+  // the Bluetooth stack. Leftover clients break later connections to the same
+  // device (seen as status 22, GATT_CONN_TERMINATE_LOCAL_HOST).
   private fun cleanConnection(gatt: BluetoothGatt) {
     knownGatts.remove(gatt)
-    gatt.disconnect()
+    pendingDescriptorWrites.remove(gatt.device.address)
+    descriptorWriteInFlight.remove(gatt.device.address)
+    try {
+      gatt.disconnect()
+    } finally {
+      gatt.close()
+    }
+  }
+
+  private fun enqueueDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor) {
+    val address = gatt.device.address
+    pendingDescriptorWrites.getOrPut(address) { java.util.ArrayDeque() }.addLast(descriptor)
+    if (address !in descriptorWriteInFlight) writeNextDescriptor(gatt)
+  }
+
+  private fun writeNextDescriptor(gatt: BluetoothGatt) {
+    val address = gatt.device.address
+    val queue = pendingDescriptorWrites[address]
+    while (queue != null && queue.isNotEmpty()) {
+      val descriptor = queue.removeFirst()
+      if (gatt.writeDescriptor(descriptor)) {
+        descriptorWriteInFlight.add(address)
+        return
+      }
+      Log.w(TAG, "writeDescriptor failed for ${descriptor.characteristic.uuid}")
+    }
+    descriptorWriteInFlight.remove(address)
   }
 
   private val scanCallback = object : ScanCallback() {
@@ -171,8 +212,11 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
 
     override fun onScanResult(callbackType: Int, result: ScanResult) {
       Log.v(TAG, "onScanResult: $callbackType + $result")
+      // device.name is the name cached by the system and is often null for a
+      // device that has never been paired; the advertised name is read first.
+      val name = result.scanRecord?.deviceName ?: result.device.name ?: ""
       scanResultSink?.success(mapOf<String, Any>(
-              "name" to (result.device.name ?: ""),
+              "name" to name,
               "deviceId" to result.device.address,
               "manufacturerDataHead" to (result.manufacturerDataHead ?: byteArrayOf()),
 //              "rawScanRecord" to (result.scanRecord ?: byteArrayOf()),
@@ -210,11 +254,19 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
           "ConnectionState" to "connected"
         ))
       } else {
-        cleanConnection(gatt)
-        sendMessage(messageConnector, mapOf(
-          "deviceId" to gatt.device.address,
-          "ConnectionState" to "disconnected"
-        ))
+        // GATT callbacks arrive on a binder thread; the connection state is kept on the main thread.
+        mainThreadHandler.post {
+          if (!knownGatts.contains(gatt)) {
+            // Already cleaned up (for example by `disconnect`); only make sure it is closed.
+            gatt.close()
+            return@post
+          }
+          cleanConnection(gatt)
+          messageConnector.send(mapOf(
+            "deviceId" to gatt.device.address,
+            "ConnectionState" to "disconnected"
+          ))
+        }
       }
     }
 
@@ -237,6 +289,14 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
           "service" to service.uuid.toString(),
           "characteristics" to service.characteristics.map { it.uuid.toString() }
         ))
+      }
+    }
+
+    override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+      Log.v(TAG, "onDescriptorWrite ${descriptor.characteristic.uuid} $status")
+      // GATT callbacks arrive on a binder thread; the queue is used from the main thread.
+      mainThreadHandler.post {
+        if (knownGatts.contains(gatt)) writeNextDescriptor(gatt)
       }
     }
 
@@ -288,17 +348,22 @@ fun Short.toByteArray(byteOrder: ByteOrder = ByteOrder.LITTLE_ENDIAN): ByteArray
         ByteBuffer.allocate(2 /*Short.SIZE_BYTES*/).order(byteOrder).putShort(this).array()
 
 fun BluetoothGatt.getCharacteristic(serviceCharacteristic: Pair<String, String>) =
-        getService(UUID.fromString(serviceCharacteristic.first)).getCharacteristic(UUID.fromString(serviceCharacteristic.second))
+        getService(UUID.fromString(serviceCharacteristic.first))?.getCharacteristic(UUID.fromString(serviceCharacteristic.second))
 
 private val DESC__CLIENT_CHAR_CONFIGURATION = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-fun BluetoothGatt.setNotifiable(serviceCharacteristic: Pair<String, String>, bleInputProperty: String) {
-  val descriptor = getCharacteristic(serviceCharacteristic).getDescriptor(DESC__CLIENT_CHAR_CONFIGURATION)
+/// Enables local notifications and returns the CCCD descriptor with its value
+/// set, ready to be written. Returns null when the characteristic or its CCCD is missing.
+fun BluetoothGatt.prepareNotifiable(serviceCharacteristic: Pair<String, String>, bleInputProperty: String): BluetoothGattDescriptor? {
+  val characteristic = getService(UUID.fromString(serviceCharacteristic.first))
+          ?.getCharacteristic(UUID.fromString(serviceCharacteristic.second)) ?: return null
+  val descriptor = characteristic.getDescriptor(DESC__CLIENT_CHAR_CONFIGURATION) ?: return null
   val (value, enable) = when (bleInputProperty) {
     "notification" -> BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE to true
     "indication" -> BluetoothGattDescriptor.ENABLE_INDICATION_VALUE to true
     else -> BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE to false
   }
+  if (!setCharacteristicNotification(characteristic, enable)) return null
   descriptor.value = value
-  setCharacteristicNotification(descriptor.characteristic, enable) && writeDescriptor(descriptor)
+  return descriptor
 }
