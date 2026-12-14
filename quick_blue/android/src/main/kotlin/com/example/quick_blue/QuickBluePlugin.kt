@@ -59,9 +59,16 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
 
   // Android runs one GATT operation at a time per connection; a second
   // writeDescriptor issued before the first one completes returns false and is
-  // lost. Descriptor writes are queued and sent one by one.
-  private val pendingDescriptorWrites = mutableMapOf<String, java.util.ArrayDeque<BluetoothGattDescriptor>>()
-  private val descriptorWriteInFlight = mutableSetOf<String>()
+  // lost. Descriptor writes are queued and sent one by one. Each write answers
+  // its setNotifiable call when it completes, fails or times out.
+  private class DescriptorWrite(
+    val descriptor: BluetoothGattDescriptor,
+    val value: ByteArray,
+    val result: Result,
+    var retried: Boolean = false
+  )
+  private val pendingDescriptorWrites = mutableMapOf<String, java.util.ArrayDeque<DescriptorWrite>>()
+  private val descriptorWriteInFlight = mutableMapOf<String, DescriptorWrite>()
 
   private fun sendMessage(messageChannel: BasicMessageChannel<Any>, message: Map<String, Any>) {
     mainThreadHandler.post { messageChannel.send(message) }
@@ -73,7 +80,13 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
         result.success(bluetoothManager.adapter.isEnabled)
       }
       "startScan" -> {
-        bluetoothManager.adapter.bluetoothLeScanner?.startScan(scanCallback)
+        val adapter = bluetoothManager.adapter
+        val scanner = if (adapter?.isEnabled == true) adapter.bluetoothLeScanner else null
+        if (scanner == null) {
+          // Same error as on Windows, so Dart can tell a scan that never started.
+          return result.error("BluetoothOff", "Bluetooth is turned off", null)
+        }
+        scanner.startScan(scanCallback)
         result.success(null)
       }
       "stopScan" -> {
@@ -122,10 +135,10 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
         val bleInputProperty = call.argument<String>("bleInputProperty")!!
         val gatt = knownGatts.find { it.device.address == deviceId }
                 ?: return result.error("IllegalArgument", "Unknown deviceId: $deviceId", null)
-        val descriptor = gatt.prepareNotifiable(service to characteristic, bleInputProperty)
+        val (descriptor, value) = gatt.prepareNotifiable(service to characteristic, bleInputProperty)
                 ?: return result.error("Characteristic unavailable", "$service/$characteristic", null)
-        enqueueDescriptorWrite(gatt, descriptor)
-        result.success(null)
+        // Answered once the meter has taken the subscription (or refused it).
+        enqueueDescriptorWrite(gatt, DescriptorWrite(descriptor, value, result))
       }
       "requestMtu" -> {
         val deviceId = call.argument<String>("deviceId")!!
@@ -176,8 +189,10 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
   // device (seen as status 22, GATT_CONN_TERMINATE_LOCAL_HOST).
   private fun cleanConnection(gatt: BluetoothGatt) {
     knownGatts.remove(gatt)
-    pendingDescriptorWrites.remove(gatt.device.address)
-    descriptorWriteInFlight.remove(gatt.device.address)
+    val address = gatt.device.address
+    val unanswered = (pendingDescriptorWrites.remove(address) ?: java.util.ArrayDeque()).toMutableList()
+    descriptorWriteInFlight.remove(address)?.let { unanswered.add(0, it) }
+    unanswered.forEach { it.result.error("Disconnected", "Device disconnected: $address", null) }
     try {
       gatt.disconnect()
     } finally {
@@ -185,29 +200,61 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
     }
   }
 
-  private fun enqueueDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor) {
+  private fun enqueueDescriptorWrite(gatt: BluetoothGatt, write: DescriptorWrite) {
     val address = gatt.device.address
-    pendingDescriptorWrites.getOrPut(address) { java.util.ArrayDeque() }.addLast(descriptor)
+    pendingDescriptorWrites.getOrPut(address) { java.util.ArrayDeque() }.addLast(write)
     if (address !in descriptorWriteInFlight) writeNextDescriptor(gatt)
   }
 
   private fun writeNextDescriptor(gatt: BluetoothGatt) {
     val address = gatt.device.address
-    val queue = pendingDescriptorWrites[address]
-    while (queue != null && queue.isNotEmpty()) {
-      val descriptor = queue.removeFirst()
-      if (gatt.writeDescriptor(descriptor)) {
-        descriptorWriteInFlight.add(address)
-        return
-      }
-      Log.w(TAG, "writeDescriptor failed for ${descriptor.characteristic.uuid}")
+    if (address in descriptorWriteInFlight) return
+    val write = pendingDescriptorWrites[address]?.pollFirst() ?: return
+    // The value is set only now: two writes to the same descriptor share one
+    // object, so setting it when queued would send the last value twice.
+    write.descriptor.value = write.value
+    if (gatt.writeDescriptor(write.descriptor)) {
+      descriptorWriteInFlight[address] = write
+      // If onDescriptorWrite never comes, the queue would stall for good.
+      mainThreadHandler.postDelayed({
+        if (descriptorWriteInFlight[address] === write) {
+          Log.w(TAG, "onDescriptorWrite timed out for ${write.descriptor.characteristic.uuid}")
+          finishDescriptorWrite(gatt, write, "Timeout", "No answer from the device")
+        }
+      }, DESCRIPTOR_WRITE_TIMEOUT_MS)
+      return
     }
+    if (!write.retried) {
+      // Usually another GATT operation is still running; try once more shortly.
+      write.retried = true
+      pendingDescriptorWrites.getOrPut(address) { java.util.ArrayDeque() }.addFirst(write)
+      mainThreadHandler.postDelayed({
+        if (knownGatts.contains(gatt)) writeNextDescriptor(gatt)
+      }, DESCRIPTOR_WRITE_RETRY_MS)
+      return
+    }
+    Log.w(TAG, "writeDescriptor failed for ${write.descriptor.characteristic.uuid}")
+    write.result.error("DescriptorWriteFailed", "writeDescriptor returned false", null)
+    writeNextDescriptor(gatt)
+  }
+
+  /// Answers the write in flight and moves on to the next one. Main thread only.
+  private fun finishDescriptorWrite(gatt: BluetoothGatt, write: DescriptorWrite, errorCode: String?, errorMessage: String?) {
+    val address = gatt.device.address
+    if (descriptorWriteInFlight[address] !== write) return
     descriptorWriteInFlight.remove(address)
+    if (errorCode == null) write.result.success(null)
+    else write.result.error(errorCode, errorMessage, null)
+    if (knownGatts.contains(gatt)) writeNextDescriptor(gatt)
   }
 
   private val scanCallback = object : ScanCallback() {
     override fun onScanFailed(errorCode: Int) {
-      Log.v(TAG, "onScanFailed: $errorCode")
+      Log.w(TAG, "onScanFailed: $errorCode")
+      // The start call has already answered, so the failure goes to the scan stream.
+      mainThreadHandler.post {
+        scanResultSink?.error("ScanFailed", "Scan failed with code $errorCode", errorCode)
+      }
     }
 
     override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -296,7 +343,11 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
       Log.v(TAG, "onDescriptorWrite ${descriptor.characteristic.uuid} $status")
       // GATT callbacks arrive on a binder thread; the queue is used from the main thread.
       mainThreadHandler.post {
-        if (knownGatts.contains(gatt)) writeNextDescriptor(gatt)
+        val write = descriptorWriteInFlight[gatt.device.address]
+        if (write == null || write.descriptor !== descriptor) return@post
+        if (status == BluetoothGatt.GATT_SUCCESS) finishDescriptorWrite(gatt, write, null, null)
+        // An unpaired DISTO refuses with an authentication status; Dart sees it.
+        else finishDescriptorWrite(gatt, write, "DescriptorWriteFailed", "GATT status $status")
       }
     }
 
@@ -350,11 +401,14 @@ fun Short.toByteArray(byteOrder: ByteOrder = ByteOrder.LITTLE_ENDIAN): ByteArray
 fun BluetoothGatt.getCharacteristic(serviceCharacteristic: Pair<String, String>) =
         getService(UUID.fromString(serviceCharacteristic.first))?.getCharacteristic(UUID.fromString(serviceCharacteristic.second))
 
+private const val DESCRIPTOR_WRITE_TIMEOUT_MS = 5_000L
+private const val DESCRIPTOR_WRITE_RETRY_MS = 200L
+
 private val DESC__CLIENT_CHAR_CONFIGURATION = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-/// Enables local notifications and returns the CCCD descriptor with its value
-/// set, ready to be written. Returns null when the characteristic or its CCCD is missing.
-fun BluetoothGatt.prepareNotifiable(serviceCharacteristic: Pair<String, String>, bleInputProperty: String): BluetoothGattDescriptor? {
+/// Enables local notifications and returns the CCCD descriptor with the value
+/// to write. Returns null when the characteristic or its CCCD is missing.
+fun BluetoothGatt.prepareNotifiable(serviceCharacteristic: Pair<String, String>, bleInputProperty: String): Pair<BluetoothGattDescriptor, ByteArray>? {
   val characteristic = getService(UUID.fromString(serviceCharacteristic.first))
           ?.getCharacteristic(UUID.fromString(serviceCharacteristic.second)) ?: return null
   val descriptor = characteristic.getDescriptor(DESC__CLIENT_CHAR_CONFIGURATION) ?: return null
@@ -364,6 +418,5 @@ fun BluetoothGatt.prepareNotifiable(serviceCharacteristic: Pair<String, String>,
     else -> BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE to false
   }
   if (!setCharacteristicNotification(characteristic, enable)) return null
-  descriptor.value = value
-  return descriptor
+  return descriptor to value
 }
