@@ -61,14 +61,23 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
   // writeDescriptor issued before the first one completes returns false and is
   // lost. Descriptor writes are queued and sent one by one. Each write answers
   // its setNotifiable call when it completes, fails or times out.
+  //
+  // A write that times out still holds its place until its late
+  // onDescriptorWrite arrives (Android holds a CCCD write while the pairing
+  // dialog is up), so that callback can never be taken for a later write to
+  // the same descriptor object.
   private class DescriptorWrite(
     val descriptor: BluetoothGattDescriptor,
     val value: ByteArray,
     val result: Result,
-    var retried: Boolean = false
+    var retried: Boolean = false,
+    var answered: Boolean = false
   )
   private val pendingDescriptorWrites = mutableMapOf<String, java.util.ArrayDeque<DescriptorWrite>>()
   private val descriptorWriteInFlight = mutableMapOf<String, DescriptorWrite>()
+  // Addresses whose first write is waiting out the retry delay; nothing else
+  // may start on them in that time.
+  private val descriptorWriteRetrying = mutableSetOf<String>()
 
   private fun sendMessage(messageChannel: BasicMessageChannel<Any>, message: Map<String, Any>) {
     mainThreadHandler.post { messageChannel.send(message) }
@@ -192,7 +201,9 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
     val address = gatt.device.address
     val unanswered = (pendingDescriptorWrites.remove(address) ?: java.util.ArrayDeque()).toMutableList()
     descriptorWriteInFlight.remove(address)?.let { unanswered.add(0, it) }
-    unanswered.forEach { it.result.error("Disconnected", "Device disconnected: $address", null) }
+    descriptorWriteRetrying.remove(address)
+    unanswered.filterNot { it.answered }
+      .forEach { it.result.error("Disconnected", "Device disconnected: $address", null) }
     try {
       gatt.disconnect()
     } finally {
@@ -203,33 +214,44 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
   private fun enqueueDescriptorWrite(gatt: BluetoothGatt, write: DescriptorWrite) {
     val address = gatt.device.address
     pendingDescriptorWrites.getOrPut(address) { java.util.ArrayDeque() }.addLast(write)
-    if (address !in descriptorWriteInFlight) writeNextDescriptor(gatt)
+    if (address !in descriptorWriteInFlight && address !in descriptorWriteRetrying) writeNextDescriptor(gatt)
   }
 
   private fun writeNextDescriptor(gatt: BluetoothGatt) {
     val address = gatt.device.address
-    if (address in descriptorWriteInFlight) return
+    if (address in descriptorWriteInFlight || address in descriptorWriteRetrying) return
     val write = pendingDescriptorWrites[address]?.pollFirst() ?: return
     // The value is set only now: two writes to the same descriptor share one
     // object, so setting it when queued would send the last value twice.
     write.descriptor.value = write.value
     if (gatt.writeDescriptor(write.descriptor)) {
       descriptorWriteInFlight[address] = write
-      // If onDescriptorWrite never comes, the queue would stall for good.
+      // Dart hears of a slow write after a while, but the write keeps its
+      // place until onDescriptorWrite comes, or for good after a longer wait,
+      // so the queue cannot stall if the callback never comes.
       mainThreadHandler.postDelayed({
-        if (descriptorWriteInFlight[address] === write) {
-          Log.w(TAG, "onDescriptorWrite timed out for ${write.descriptor.characteristic.uuid}")
-          finishDescriptorWrite(gatt, write, "Timeout", "No answer from the device")
+        if (descriptorWriteInFlight[address] === write && !write.answered) {
+          Log.w(TAG, "onDescriptorWrite slow for ${write.descriptor.characteristic.uuid}")
+          write.answered = true
+          write.result.error("Timeout", "No answer from the device", null)
         }
       }, DESCRIPTOR_WRITE_TIMEOUT_MS)
+      mainThreadHandler.postDelayed({
+        if (descriptorWriteInFlight[address] === write) {
+          Log.w(TAG, "onDescriptorWrite never came for ${write.descriptor.characteristic.uuid}")
+          finishDescriptorWrite(gatt, write, "Timeout", "No answer from the device")
+        }
+      }, DESCRIPTOR_WRITE_ABANDON_MS)
       return
     }
     if (!write.retried) {
       // Usually another GATT operation is still running; try once more shortly.
       write.retried = true
       pendingDescriptorWrites.getOrPut(address) { java.util.ArrayDeque() }.addFirst(write)
+      descriptorWriteRetrying.add(address)
       mainThreadHandler.postDelayed({
-        if (knownGatts.contains(gatt)) writeNextDescriptor(gatt)
+        // An old connection's retry leaves a newer connection's flag alone.
+        if (knownGatts.contains(gatt) && descriptorWriteRetrying.remove(address)) writeNextDescriptor(gatt)
       }, DESCRIPTOR_WRITE_RETRY_MS)
       return
     }
@@ -243,8 +265,11 @@ class QuickBluePlugin: FlutterPlugin, MethodCallHandler, EventChannel.StreamHand
     val address = gatt.device.address
     if (descriptorWriteInFlight[address] !== write) return
     descriptorWriteInFlight.remove(address)
-    if (errorCode == null) write.result.success(null)
-    else write.result.error(errorCode, errorMessage, null)
+    if (!write.answered) {
+      write.answered = true
+      if (errorCode == null) write.result.success(null)
+      else write.result.error(errorCode, errorMessage, null)
+    }
     if (knownGatts.contains(gatt)) writeNextDescriptor(gatt)
   }
 
@@ -403,6 +428,8 @@ fun BluetoothGatt.getCharacteristic(serviceCharacteristic: Pair<String, String>)
 
 private const val DESCRIPTOR_WRITE_TIMEOUT_MS = 5_000L
 private const val DESCRIPTOR_WRITE_RETRY_MS = 200L
+// Longer than the app gives the pairing dialog (60 s).
+private const val DESCRIPTOR_WRITE_ABANDON_MS = 75_000L
 
 private val DESC__CLIENT_CHAR_CONFIGURATION = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
