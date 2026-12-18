@@ -9,6 +9,7 @@
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Bluetooth.Advertisement.h>
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
+#include <winrt/Windows.Devices.Enumeration.h>
 
 #include <flutter/method_channel.h>
 #include <flutter/basic_message_channel.h>
@@ -23,6 +24,7 @@
 #include <sstream>
 #include <algorithm>
 #include <iomanip>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -42,6 +44,7 @@ using namespace winrt::Windows::Devices::Radios;
 using namespace winrt::Windows::Devices::Bluetooth;
 using namespace winrt::Windows::Devices::Bluetooth::Advertisement;
 using namespace winrt::Windows::Devices::Bluetooth::GenericAttributeProfile;
+using namespace winrt::Windows::Devices::Enumeration;
 
 using flutter::EncodableValue;
 using flutter::EncodableMap;
@@ -78,6 +81,29 @@ std::string to_uuidstr(winrt::guid guid) {
   return std::string{ chars };
 }
 
+// "xx:xx:xx:xx:xx:xx", the form Windows writes a Bluetooth address in.
+constexpr size_t kBluetoothAddressLength = 17;
+
+// That text as the number BluetoothLEDevice::BluetoothAddress gives, so the id equals a scan result's; 0 when it is not an address.
+uint64_t ParseBluetoothAddress(std::string const& text) {
+  if (text.size() != kBluetoothAddressLength) return 0;
+  uint64_t address = 0;
+  for (size_t i = 0; i < text.size(); ++i) {
+    auto c = text[i];
+    if (i % 3 == 2) {
+      if (c != ':') return 0;
+      continue;
+    }
+    uint64_t digit = 0;
+    if (c >= '0' && c <= '9') digit = static_cast<uint64_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') digit = static_cast<uint64_t>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') digit = static_cast<uint64_t>(c - 'A' + 10);
+    else return 0;
+    address = (address << 4) | digit;
+  }
+  return address;
+}
+
 struct BluetoothDeviceAgent {
   BluetoothLEDevice device;
   winrt::event_token connnectionStatusChangedToken;
@@ -99,6 +125,14 @@ struct BluetoothDeviceAgent {
 void CloseService(GattDeviceService const& service) {
   try {
     if (service) service.Close();
+  } catch (...) {}
+}
+
+// Close can wait for the Bluetooth stack while the stack waits for the platform thread, so a connect attempt's device is closed on the thread pool.
+winrt::fire_and_forget CloseDeviceInBackground(BluetoothLEDevice device) {
+  try {
+    co_await winrt::resume_background();
+    device.Close();
   } catch (...) {}
 }
 
@@ -216,6 +250,8 @@ using SharedResult = std::shared_ptr<flutter::MethodResult<EncodableValue>>;
 constexpr int64_t kDefaultMtu = 23;
 // Names learned from scans are dropped once there are this many.
 constexpr size_t kMaxDeviceNames = 512;
+// The DeviceInformation property holding a device's Bluetooth address; an enumeration returns it only when asked for.
+constexpr wchar_t kDeviceAddressProperty[] = L"System.Devices.Aep.DeviceAddress";
 
 class QuickBlueWindowsPlugin : public flutter::Plugin, public flutter::StreamHandler<EncodableValue> {
  public:
@@ -288,6 +324,8 @@ class QuickBlueWindowsPlugin : public flutter::Plugin, public flutter::StreamHan
   winrt::fire_and_forget RequestMtuAsync(BluetoothLEDevice device, uint64_t expectedMtu);
   winrt::fire_and_forget ReadValueAsync(BluetoothLEDevice device, std::string service, std::string characteristic, GattCharacteristic cached);
   winrt::fire_and_forget WriteValueAsync(BluetoothLEDevice device, std::string service, std::string characteristic, GattCharacteristic cached, std::vector<uint8_t> value, std::string bleOutputProperty);
+  winrt::fire_and_forget PairAsync(DeviceInformationCustomPairing custom, SharedResult result);
+  winrt::fire_and_forget GetSystemDevicesAsync(SharedResult result);
   void KeepServices(uint64_t bluetoothAddress, BluetoothLEDevice device, std::vector<GattDeviceService> services);
   void KeepCharacteristic(uint64_t bluetoothAddress, BluetoothLEDevice device, std::string characteristic, GattCharacteristic gattCharacteristic);
   static GattCharacteristic CachedCharacteristic(BluetoothDeviceAgent const& agent, std::string const& characteristic);
@@ -622,6 +660,34 @@ void QuickBlueWindowsPlugin::HandleMethodCallInternal(
     WriteValueAsync(it->second->device, service, characteristic, CachedCharacteristic(*it->second, characteristic), value, bleOutputProperty);
     result->Success(nullptr);
     result.reset();
+  } else if (method_name.compare("isPaired") == 0) {
+    auto args = std::get<EncodableMap>(*method_call.arguments());
+    auto deviceId = std::get<std::string>(args[EncodableValue("deviceId")]);
+    auto it = connectedDevices.find(std::stoull(deviceId));
+    if (it == connectedDevices.end()) {
+      result->Error("IllegalArgument", "Unknown devicesId:" + deviceId);
+      return;
+    }
+    // Windows does not update a device object after a pairing, so this is the state at connect; pair answers for itself.
+    result->Success(EncodableValue(it->second->device.DeviceInformation().Pairing().IsPaired()));
+    result.reset();
+  } else if (method_name.compare("pair") == 0) {
+    auto args = std::get<EncodableMap>(*method_call.arguments());
+    auto deviceId = std::get<std::string>(args[EncodableValue("deviceId")]);
+    auto it = connectedDevices.find(std::stoull(deviceId));
+    if (it == connectedDevices.end()) {
+      result->Error("IllegalArgument", "Unknown devicesId:" + deviceId);
+      return;
+    }
+    // Read while HandleMethodCall still owns the result, so a failure here is answered.
+    auto custom = it->second->device.DeviceInformation().Pairing().Custom();
+    // Answered once Windows has paired or refused.
+    SharedResult shared = std::move(result);
+    PairAsync(custom, shared);
+  } else if (method_name.compare("getSystemDevices") == 0) {
+    // Answered once Windows has listed the devices it holds.
+    SharedResult shared = std::move(result);
+    GetSystemDevicesAsync(shared);
   } else {
     result->NotImplemented();
   }
@@ -711,10 +777,17 @@ winrt::fire_and_forget QuickBlueWindowsPlugin::ConnectAsync(uint64_t bluetoothAd
       dispatcher->Post([self, bluetoothAddress, connectId]() { self->FailConnect(bluetoothAddress, connectId); });
       co_return;
     }
-    auto servicesResult = co_await device.GetGattServicesAsync();
+    // Uncached, so the query has to reach the device: a paired meter that is off or taken fails here instead of answering from the system cache.
+    auto queried = std::chrono::steady_clock::now();
+    auto servicesResult = co_await device.GetGattServicesAsync(BluetoothCacheMode::Uncached);
+    // Right after a link comes up the query can fail at once; an absent meter takes seconds to fail, so only a quick failure is asked again.
+    if (servicesResult.Status() == GattCommunicationStatus::Unreachable && std::chrono::steady_clock::now() - queried < std::chrono::seconds(2)) {
+      co_await winrt::resume_after(std::chrono::milliseconds(500));
+      servicesResult = co_await device.GetGattServicesAsync(BluetoothCacheMode::Uncached);
+    }
     if (servicesResult.Status() != GattCommunicationStatus::Success) {
       OutputDebugString((L"GetGattServicesAsync error: " + winrt::to_hstring((int32_t)servicesResult.Status()) + L"\n").c_str());
-      device.Close();
+      CloseDeviceInBackground(device);
       dispatcher->Post([self, bluetoothAddress, connectId]() { self->FailConnect(bluetoothAddress, connectId); });
       co_return;
     }
@@ -723,9 +796,7 @@ winrt::fire_and_forget QuickBlueWindowsPlugin::ConnectAsync(uint64_t bluetoothAd
     });
   } catch (winrt::hresult_error const& e) {
     LogHresult(L"ConnectAsync", e);
-    if (device) {
-      try { device.Close(); } catch (...) {}
-    }
+    if (device) CloseDeviceInBackground(device);
     dispatcher->Post([self, bluetoothAddress, connectId]() { self->FailConnect(bluetoothAddress, connectId); });
   }
 }
@@ -757,10 +828,7 @@ void QuickBlueWindowsPlugin::FinishConnect(uint64_t bluetoothAddress, uint64_t c
         }
       });
   connectedDevices.insert(std::make_pair(bluetoothAddress, std::make_unique<BluetoothDeviceAgent>(device, token)));
-  // ConnectionStatus is not read here. For a paired meter the service list
-  // above can come from the system cache before any link exists, so the
-  // status can still read Disconnected; the first GATT call opens the link.
-  // A real drop is reported by the ConnectionStatusChanged handler.
+  // The uncached service query in ConnectAsync opened the link, so this reports a live one; the handler above reports a later drop.
   SendConnectionState(bluetoothAddress, "connected");
 }
 
@@ -1084,6 +1152,74 @@ winrt::fire_and_forget QuickBlueWindowsPlugin::WriteValueAsync(BluetoothLEDevice
     dispatcher->Post([self, address, device, characteristic, found]() {
       self->KeepCharacteristic(address, device, characteristic, found);
     });
+  }
+}
+
+winrt::fire_and_forget QuickBlueWindowsPlugin::PairAsync(DeviceInformationCustomPairing custom, SharedResult result) {
+  auto dispatcher = dispatcher_;
+  winrt::event_token token{};
+  try {
+    // Runs on a WinRT thread. The meter pairs with Just Works, so there is nothing to show or to compare.
+    token = custom.PairingRequested([](DeviceInformationCustomPairing const&, DevicePairingRequestedEventArgs const& args) {
+      try {
+        if (args.PairingKind() == DevicePairingKinds::ConfirmOnly) args.Accept();
+      } catch (winrt::hresult_error const& e) {
+        LogHresult(L"PairingRequested", e);
+      }
+    });
+    // Called before the first suspension, so on the platform thread: Windows shows its pairing prompt only for a request made on a UI thread.
+    auto pairingResult = co_await custom.PairAsync(DevicePairingKinds::ConfirmOnly, DevicePairingProtectionLevel::Encryption);
+    auto status = pairingResult.Status();
+    auto paired = status == DevicePairingResultStatus::Paired || status == DevicePairingResultStatus::AlreadyPaired;
+    OutputDebugString((L"PairAsync status " + winrt::to_hstring(static_cast<int32_t>(status)) + L"\n").c_str());
+    dispatcher->Post([result, status, paired]() {
+      result->Success(EncodableValue(EncodableMap{
+        {EncodableValue("status"), EncodableValue(static_cast<int32_t>(status))},
+        {EncodableValue("paired"), EncodableValue(paired)},
+      }));
+    });
+  } catch (winrt::hresult_error const& e) {
+    // Windows can throw instead of returning a status; Dart gets an error then and has to read it as not paired.
+    LogHresult(L"PairAsync", e);
+    auto message = winrt::to_string(e.message());
+    auto code = HresultCode(e);
+    dispatcher->Post([result, message, code]() { result->Error("WinRTError", message, EncodableValue(code)); });
+  }
+  // The answer is already posted, so a failure to unregister cannot change it.
+  if (token) {
+    try { custom.PairingRequested(token); } catch (...) {}
+  }
+}
+
+winrt::fire_and_forget QuickBlueWindowsPlugin::GetSystemDevicesAsync(SharedResult result) {
+  auto dispatcher = dispatcher_;
+  try {
+    auto selector = BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected);
+    auto connected = co_await DeviceInformation::FindAllAsync(selector, { kDeviceAddressProperty });
+    EncodableList devices;
+    for (auto&& info : connected) {
+      try {
+        auto address = ParseBluetoothAddress(winrt::to_string(winrt::unbox_value_or<winrt::hstring>(info.Properties().TryLookup(kDeviceAddressProperty), L"")));
+        if (address == 0) {
+          // The id ends with the address. Opening the device to ask for it would add one more holder of its link.
+          auto id = winrt::to_string(info.Id());
+          if (id.size() >= kBluetoothAddressLength) address = ParseBluetoothAddress(id.substr(id.size() - kBluetoothAddressLength));
+        }
+        if (address == 0) continue;
+        devices.push_back(EncodableValue(EncodableMap{
+          {EncodableValue("deviceId"), EncodableValue(std::to_string(address))},
+          {EncodableValue("name"), EncodableValue(winrt::to_string(info.Name()))},
+        }));
+      } catch (winrt::hresult_error const& e) {
+        LogHresult(L"GetSystemDevicesAsync device", e);
+      }
+    }
+    dispatcher->Post([result, devices]() { result->Success(EncodableValue(devices)); });
+  } catch (winrt::hresult_error const& e) {
+    LogHresult(L"GetSystemDevicesAsync", e);
+    auto message = winrt::to_string(e.message());
+    auto code = HresultCode(e);
+    dispatcher->Post([result, message, code]() { result->Error("WinRTError", message, EncodableValue(code)); });
   }
 }
 

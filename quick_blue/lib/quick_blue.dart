@@ -89,4 +89,13 @@ class QuickBlue {
   }
 
   static Future<int> requestMtu(String deviceId, int expectedMtu) => _platform.requestMtu(deviceId, expectedMtu);
+
+  /// Windows only. Whether the system had a pairing record for the connected device when it connected; a later [pair] does not change the answer.
+  static Future<bool> isPaired(String deviceId) => _platform.isPaired(deviceId);
+
+  /// Windows only. Pairs the connected device; the answer comes once the system has paired or refused, which can wait on the user.
+  static Future<BluePairingResult> pair(String deviceId) => _platform.pair(deviceId);
+
+  /// Windows only. The devices the system itself holds connected; a scan misses a device that stops advertising while connected.
+  static Future<List<BlueSystemDevice>> getSystemDevices() => _platform.getSystemDevices();
 }

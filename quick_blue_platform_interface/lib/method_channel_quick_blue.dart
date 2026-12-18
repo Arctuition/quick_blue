@@ -140,4 +140,26 @@ class MethodChannelQuickBlue extends QuickBluePlatform {
     }).then((_) => _log('requestMtu invokeMethod success'));
     return await _mtuConfigController.stream.first;
   }
+
+  @override
+  Future<bool> isPaired(String deviceId) async {
+    bool result = await _method.invokeMethod('isPaired', {
+      'deviceId': deviceId,
+    });
+    return result;
+  }
+
+  @override
+  Future<BluePairingResult> pair(String deviceId) async {
+    var result = await _method.invokeMethod('pair', {
+      'deviceId': deviceId,
+    });
+    return BluePairingResult.fromMap(result);
+  }
+
+  @override
+  Future<List<BlueSystemDevice>> getSystemDevices() async {
+    List devices = await _method.invokeMethod('getSystemDevices');
+    return devices.map((item) => BlueSystemDevice.fromMap(item)).toList();
+  }
 }
