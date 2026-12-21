@@ -62,4 +62,18 @@ abstract class QuickBluePlatform extends PlatformInterface {
   Future<void> writeValue(String deviceId, String service, String characteristic, Uint8List value, BleOutputProperty bleOutputProperty);
 
   Future<int> requestMtu(String deviceId, int expectedMtu);
+
+  // The three below are not abstract, so a platform class written before they existed still compiles; only Windows implements them.
+
+  Future<bool> isPaired(String deviceId) {
+    throw UnimplementedError('isPaired() has not been implemented.');
+  }
+
+  Future<BluePairingResult> pair(String deviceId) {
+    throw UnimplementedError('pair() has not been implemented.');
+  }
+
+  Future<List<BlueSystemDevice>> getSystemDevices() {
+    throw UnimplementedError('getSystemDevices() has not been implemented.');
+  }
 }
